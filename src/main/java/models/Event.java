@@ -8,9 +8,9 @@ public class Event {
 
     private final Map<String, String> attributes;
 
-    private final Long timestamp;
+    private final Timestamp timestamp;
 
-    public Event(EventID id, String name, Map<String, String> attributes, long timestamp) {
+    public Event(EventID id, String name, Map<String, String> attributes, Timestamp timestamp) {
         this.id = id;
         this.name = name;
         this.attributes = attributes;
@@ -21,7 +21,7 @@ public class Event {
         return id;
     }
 
-    public Long getTimeStamp() {
+    public Timestamp getTimeStamp() {
         return timestamp;
     }
     public String getName() {

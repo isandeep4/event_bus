@@ -4,18 +4,16 @@ import retry.RetryAlgorithm;
 import utils.KeyedExecutor;
 import utils.Timer;
 
-import java.util.Collections;
-import java.util.HashSet;
-import java.util.Map;
-import java.util.Set;
+import java.util.*;
 import java.util.concurrent.*;
 
 public class EventBus {
-    private final Map<Topic, Map<EventID, Event>> bus;
+    private final Map<Topic, List<Event>> bus;
     private final KeyedExecutor executor;
-    private final Map<Topic, Set<Subscription>> subscribers;
-    private final Map<Topic, ConcurrentSkipListMap<Long, EventID>> eventTimeStamps;
-    private final Map<Topic, Map<EntityID, EventID>> subscriberIndexes;
+    private final Map<Topic, Set<Subscription>> subscriptions;
+    private final Map<Topic, ConcurrentSkipListMap<Timestamp, Index>> timestampIndex;
+    private final Map<Topic, Map<EntityID, Index>> subscriberIndexes;
+    private final Map<Topic, Map<EventID, Index>> eventIndex;
     private final RetryAlgorithm<Event, Void> retryAlgorithm;
     private final EventBus deadLetterQueue;
     private final Timer timer;
@@ -26,9 +24,17 @@ public class EventBus {
         this.deadLetterQueue = deadLetterQueue;
         this.timer = timer;
         bus = new ConcurrentHashMap<>();
-        subscribers = new ConcurrentHashMap<>();
-        eventTimeStamps = new ConcurrentSkipListMap<>();
+        subscriptions = new ConcurrentHashMap<>();
+        eventIndex = new ConcurrentHashMap<>();
         subscriberIndexes = new ConcurrentHashMap<>();
+        this.timestampIndex = new ConcurrentHashMap<>();
+    }
+    public void registerTopic(Topic topic) {
+        bus.put(topic, new CopyOnWriteArrayList<>());
+        subscriptions.put(topic, Collections.newSetFromMap(new ConcurrentHashMap<>()));
+        subscriberIndexes.put(topic, new ConcurrentHashMap<>());
+        timestampIndex.put(topic, new ConcurrentSkipListMap<>());
+        eventIndex.put(topic, new ConcurrentHashMap<>());
     }
 
     public void publish(Topic topic, Event event){
@@ -36,19 +42,25 @@ public class EventBus {
     }
 
     private void addEventToBus(Topic topic, Event event) {
-        bus.putIfAbsent(topic, new ConcurrentHashMap<>());
-        bus.get(topic).put(event.getId(), event);
-        eventTimeStamps.putIfAbsent(topic, new ConcurrentSkipListMap<>());
-        eventTimeStamps.get(topic).put(event.getTimeStamp(), event.getId());
-        subscribers.getOrDefault(topic, Collections.newSetFromMap(new ConcurrentHashMap<>()))
+        final var currentIndex = new Index(bus.get(topic).size());
+        timestampIndex.get(topic).put(event.getTimeStamp(), currentIndex);
+        eventIndex.get(topic).put(event.getId(), currentIndex);
+        bus.get(topic).add(event);
+        subscriptions.getOrDefault(topic, Collections.newSetFromMap(new ConcurrentHashMap<>()))
                 .stream()
                 .filter(subscription -> SubscriptionType.PUSH.equals(subscription.getType()))
                 .forEach(subscription -> push(event, subscription));
     }
-    public CompletionStage<Event> poll(Topic topic, EntityID subscriber){
-        return executor.get(topic.getName() + subscriber, () -> {
-            final EventID eventId = subscriberIndexes.getOrDefault(topic, new ConcurrentHashMap<>()).get(subscriber);
-            return bus.getOrDefault(topic, new ConcurrentHashMap<>()).get(eventId);
+    public CompletionStage<Event> poll(Topic topic, EntityID subscriber) {
+        return executor.get(topic.getName() + subscriber.getId(), () -> {
+            final Index index = subscriberIndexes.get(topic).get(subscriber);
+            try {
+                final Event event = bus.get(topic).get(index.getVal());
+                subscriberIndexes.get(topic).put(subscriber, index.increment());
+                return event;
+            } catch (IndexOutOfBoundsException exception) {
+                return null;
+            }
         });
     }
     public void push(Event event, Subscription subscription){
@@ -66,20 +78,33 @@ public class EventBus {
     }
 
     public void subscribe(final Subscription subscription){
-        subscribers.putIfAbsent(subscription.getTopic(), Collections.newSetFromMap(new ConcurrentHashMap<>()));
-        subscribers.getOrDefault(subscription.getTopic(), new HashSet<>()).add(subscription);
-        setIndexFromTimeStamp(subscription.getTopic(), timer.getTime(), subscription.getsubscriberId());
+        executor.submit(subscription.getTopic().getName(), ()->{
+         final var topicId = subscription.getTopic();
+         subscriptions.get(topicId).add(subscription);
+         subscriberIndexes.get(topicId).put(subscription.getsubscriberId(), new Index(bus.get(topicId).size()));
+        });
     }
-    public Event getEvent(final Topic topic, final String eventId){
-        return bus.get(topic).get(eventId);
+    public CompletionStage<Event> getEvent(final Topic topic, final String eventId){
+        return executor.get(topic.getName(), ()->{
+            final var index = eventIndex.get(topic).get(eventId);
+            return bus.get(topic).get(index.getVal());
+        });
     }
-    public void setIndexFromTimeStamp(Topic topic, Long timestamp, EntityID subscriberId){
-        Map.Entry<Long, EventID> next = eventTimeStamps.getOrDefault(topic, new ConcurrentSkipListMap<>()).higherEntry(timestamp);
-        final var eventId = next != null ? next.getValue() : new EventID(null);
-       subscriberIndexes.get(topic).put(subscriberId, eventId);
+    public CompletionStage<Void> setIndexFromTimeStamp(Topic topic, Timestamp timestamp, EntityID subscriber){
+       return executor.submit(topic.getName()+ subscriber.getId(), ()->{
+           final var entry = timestampIndex.get(topic).higherEntry(timestamp);
+           if (entry == null){
+               subscriberIndexes.get(topic).put(subscriber, new Index(bus.get(topic).size()));
+           }else{
+               subscriberIndexes.get(topic).put(subscriber, entry.getValue());
+           }
+       });
     }
-    public void setIndexFromEvent(Topic topic, EventID eventId, EntityID subscriberId){
-        subscriberIndexes.get(topic).put(subscriberId, eventId);
+    public CompletionStage<Void> setIndexFromEvent(Topic topic, EventID eventId, EntityID subscriberId){
+        return executor.submit(topic.getName(), ()->{
+            final var index = eventIndex.get(topic).get(eventId);
+            subscriberIndexes.get(topic).put(subscriberId, index.increment());
+        });
     }
 
 }

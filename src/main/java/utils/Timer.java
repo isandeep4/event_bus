@@ -1,10 +1,11 @@
 package utils;
 
 import com.google.inject.Singleton;
+import models.Timestamp;
 
 @Singleton
 public class Timer {
-    public long getTime() {
-        return System.nanoTime();
+    public Timestamp getTime() {
+        return new Timestamp(System.nanoTime());
     }
 }
